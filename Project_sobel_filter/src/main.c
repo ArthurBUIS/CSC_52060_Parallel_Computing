@@ -220,180 +220,6 @@ void create_pixel_type()
     MPI_Type_commit(&MPI_PIXEL);
 }
 
-/*
- * Load a GIF image from a file and return a
- * structure of type animated_gif.
- */
-animated_gif *
-load_pixels( char * filename ) 
-{
-    int rank, size;
-    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &size);
-
-    GifFileType *g = NULL;
-    int n_images = 0;
-    int *width = NULL;
-    int *height = NULL;
-
-    pixel *global_pixels = NULL;   /* buffer sur le rank 0 */
-    int *img_offsets = NULL;       /* offset de chaque image dans le buffer global */
-    int total_pixels = 0;
-// J'ai choisi de passer à une représentation en 1D seulement, plus simple vu 
-// la redistribution des pixels en MPI
-
-// Ici on charge le GIF sur le rank 0 pour préparer la distribution
-
-    if (rank == 0)
-    {
-        int error;
-        g = DGifOpenFileName(filename, &error);
-        if (!g) return NULL;
-
-        if (DGifSlurp(g) != GIF_OK)
-            return NULL;
-
-        n_images = g->ImageCount;
-
-        width = malloc(n_images * sizeof(int));
-        height = malloc(n_images * sizeof(int));
-        img_offsets = malloc(n_images * sizeof(int));
-
-        ColorMapObject *colmap = g->SColorMap;
-        if (!colmap) return NULL;
-
-        for (int i = 0; i < n_images; i++)
-        {
-            width[i] = g->SavedImages[i].ImageDesc.Width;
-            height[i] = g->SavedImages[i].ImageDesc.Height;
-
-            img_offsets[i] = total_pixels;
-            total_pixels += width[i] * height[i];
-        }
-
-        global_pixels = malloc(total_pixels * sizeof(pixel));
-
-        for (int i = 0; i < n_images; i++)
-        {
-            int npix = width[i] * height[i];
-
-            for (int j = 0; j < npix; j++)
-            {
-                int c = g->SavedImages[i].RasterBits[j];
-
-                global_pixels[img_offsets[i] + j].r =
-                    colmap->Colors[c].Red;
-                global_pixels[img_offsets[i] + j].g =
-                    colmap->Colors[c].Green;
-                global_pixels[img_offsets[i] + j].b =
-                    colmap->Colors[c].Blue;
-            }
-        }
-    }
-
-// Broadcast des informations sur le gif, pour que tous les process en disposent
-
-    MPI_Bcast(&n_images, 1, MPI_INT, 0, MPI_COMM_WORLD);
-
-    if (rank != 0)
-    {
-        width = malloc(n_images * sizeof(int));
-        height = malloc(n_images * sizeof(int));
-        img_offsets = malloc(n_images * sizeof(int));
-    }
-
-    MPI_Bcast(width, n_images, MPI_INT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(height, n_images, MPI_INT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(img_offsets, n_images, MPI_INT, 0, MPI_COMM_WORLD);
-
-    /* Broadcast total_pixels */
-    MPI_Bcast(&total_pixels, 1, MPI_INT, 0, MPI_COMM_WORLD);
-
-// On calcule les paramètres du scatterv/gatherv pour une répartition égale
-
-    int base = total_pixels / size;
-    int rem  = total_pixels % size;
-
-    int *counts = malloc(size * sizeof(int));
-    int *displs = malloc(size * sizeof(int));
-
-    for (int i = 0; i < size; i++)
-        counts[i] = base + (i < rem ? 1 : 0);
-
-    displs[0] = 0;
-    for (int i = 1; i < size; i++)
-        displs[i] = displs[i-1] + counts[i-1];
-
-    int local_count = counts[rank];
-    pixel *local_pixels = malloc(local_count * sizeof(pixel));
-
-// Scatterv: distribue les pixels à chaque process MPI
-
-    MPI_Scatterv(global_pixels,
-                 counts,
-                 displs,
-                 MPI_PIXEL,
-                 local_pixels,
-                 local_count,
-                 MPI_PIXEL,
-                 0,
-                 MPI_COMM_WORLD);
-
-// Traitement des pixels par chaque process MPI
-
-    for (int i = 0; i < local_count; i++)
-    {
-        /* Exemple neutre */
-        local_pixels[i].r = local_pixels[i].r;
-    }
-
-// Gatherv: rassemble les pixels modifiés de chaque process MPI, le tout sur le rank 0
-
-    MPI_Gatherv(local_pixels,
-                local_count,
-                MPI_PIXEL,
-                global_pixels,
-                counts,
-                displs,
-                MPI_PIXEL,
-                0,
-                MPI_COMM_WORLD);
-
-// Dernière étape, on reconstruit la structure 'animated_gif' sur le rank 0
-
-    if (rank == 0)
-    {
-        animated_gif *image = malloc(sizeof(animated_gif));
-
-        image->n_images = n_images;
-        image->width = width;
-        image->height = height;
-        image->g = g;
-
-        pixel **p = malloc(n_images * sizeof(pixel*));
-
-        for (int i = 0; i < n_images; i++)
-            p[i] = &global_pixels[img_offsets[i]];
-
-        image->p = p;
-
-        free(counts);
-        free(displs);
-        free(local_pixels);
-
-        return image;
-    }
-
-    free(width);
-    free(height);
-    free(img_offsets);
-    free(counts);
-    free(displs);
-    free(local_pixels);
-
-    return NULL;
-}
-
 
 int 
 output_modified_read_gif( char * filename, GifFileType * g ) 
@@ -773,27 +599,27 @@ store_pixels( char * filename, animated_gif * image )
     return 1 ;
 }
 
-void
-apply_gray_filter( animated_gif * image )
+void apply_gray_filter(animated_gif *image)
 {
-    int i, j ;
-    pixel ** p ;
+    int i, j;
+    pixel **p = image->p;
 
-    p = image->p ;
-
-    for ( i = 0 ; i < image->n_images ; i++ )
+    // Boucle OpenMP ajoutée
+    #pragma omp parallel for private(j) schedule(static)
+    for (i = 0; i < image->n_images; i++)
     {
-        for ( j = 0 ; j < image->width[i] * image->height[i] ; j++ )
+        for (j = 0; j < image->width[i] * image->height[i]; j++)
         {
-            int moy ;
+            int moy;
 
-            moy = (p[i][j].r + p[i][j].g + p[i][j].b)/3 ;
-            if ( moy < 0 ) moy = 0 ;
-            if ( moy > 255 ) moy = 255 ;
+            moy = (p[i][j].r + p[i][j].g + p[i][j].b) / 3;
 
-            p[i][j].r = moy ;
-            p[i][j].g = moy ;
-            p[i][j].b = moy ;
+            if (moy < 0) moy = 0;
+            if (moy > 255) moy = 255;
+
+            p[i][j].r = moy;
+            p[i][j].g = moy;
+            p[i][j].b = moy;
         }
     }
 }
@@ -801,248 +627,218 @@ apply_gray_filter( animated_gif * image )
 #define CONV(l,c,nb_c) \
     (l)*(nb_c)+(c)
 
-void apply_gray_line( animated_gif * image ) 
+void apply_gray_line(animated_gif *image)
 {
-    int i, j, k ;
-    pixel ** p ;
+    int i, j, k;
+    pixel **p = image->p;
 
-    p = image->p ;
-
-    for ( i = 0 ; i < image->n_images ; i++ )
+    // Boucle OpenMP ajoutée
+    #pragma omp parallel for private(j,k) schedule(static)
+    for (i = 0; i < image->n_images; i++)
     {
-        for ( j = 0 ; j < 10 ; j++ )
+        for (j = 0; j < 10; j++)
         {
-            for ( k = image->width[i]/2 ; k < image->width[i] ; k++ )
+            for (k = image->width[i]/2; k < image->width[i]; k++)
             {
-            p[i][CONV(j,k,image->width[i])].r = 0 ;
-            p[i][CONV(j,k,image->width[i])].g = 0 ;
-            p[i][CONV(j,k,image->width[i])].b = 0 ;
+                p[i][CONV(j,k,image->width[i])].r = 0;
+                p[i][CONV(j,k,image->width[i])].g = 0;
+                p[i][CONV(j,k,image->width[i])].b = 0;
             }
         }
     }
 }
 
-void
-apply_blur_filter( animated_gif * image, int size, int threshold )
+void apply_blur_filter(animated_gif *image, int size, int threshold)
 {
-    int i, j, k ;
-    int width, height ;
-    int end = 0 ;
-    int n_iter = 0 ;
+    int i, j, k;
+    int width, height;
+    int end = 0;
+    int n_iter = 0;
 
-    pixel ** p ;
-    pixel * new ;
+    pixel **p = image->p;
+    pixel *new;
 
-    /* Get the pixels of all images */
-    p = image->p ;
-
-
-    /* Process all images */
-    for ( i = 0 ; i < image->n_images ; i++ )
+    #pragma omp parallel for private(j,k,width,height,new,end,n_iter)
+    for (i = 0; i < image->n_images; i++)
     {
-        n_iter = 0 ;
-        width = image->width[i] ;
-        height = image->height[i] ;
+        width = image->width[i];
+        height = image->height[i];
+        n_iter = 0;
 
-        /* Allocate array of new pixels */
-        new = (pixel *)malloc(width * height * sizeof( pixel ) ) ;
+        new = (pixel *)malloc(width * height * sizeof(pixel));
 
-
-        /* Perform at least one blur iteration */
         do
         {
-            end = 1 ;
-            n_iter++ ;
+            end = 1;
+            n_iter++;
 
+            const int h10 = height / 10;
+            const int h90 = (9 * height) / 10;
 
-	for(j=0; j<height-1; j++)
-	{
-		for(k=0; k<width-1; k++)
-		{
-			new[CONV(j,k,width)].r = p[i][CONV(j,k,width)].r ;
-			new[CONV(j,k,width)].g = p[i][CONV(j,k,width)].g ;
-			new[CONV(j,k,width)].b = p[i][CONV(j,k,width)].b ;
-		}
-	}
-
-            /* Apply blur on top part of image (10%) */
-            for(j=size; j<height/10-size; j++)
+            #pragma omp parallel for collapse(2)
+            for (j = 0; j < height-1; j++)
             {
-                for(k=size; k<width-size; k++)
+                for (k = 0; k < width-1; k++)
                 {
-                    int stencil_j, stencil_k ;
-                    int t_r = 0 ;
-                    int t_g = 0 ;
-                    int t_b = 0 ;
+                    new[CONV(j,k,width)] = p[i][CONV(j,k,width)];
+                }
+            }
 
-                    for ( stencil_j = -size ; stencil_j <= size ; stencil_j++ )
-                    {
-                        for ( stencil_k = -size ; stencil_k <= size ; stencil_k++ )
+            #pragma omp parallel for collapse(2)
+            for (j = size; j < h10 - size; j++)
+            {
+                for (k = size; k < width-size; k++)
+                {
+                    int stencil_j, stencil_k;
+                    int t_r = 0, t_g = 0, t_b = 0;
+
+                    for (stencil_j = -size; stencil_j <= size; stencil_j++)
+                        for (stencil_k = -size; stencil_k <= size; stencil_k++)
                         {
-                            t_r += p[i][CONV(j+stencil_j,k+stencil_k,width)].r ;
-                            t_g += p[i][CONV(j+stencil_j,k+stencil_k,width)].g ;
-                            t_b += p[i][CONV(j+stencil_j,k+stencil_k,width)].b ;
+                            pixel px = p[i][CONV(j+stencil_j,k+stencil_k,width)];
+                            t_r += px.r;
+                            t_g += px.g;
+                            t_b += px.b;
                         }
-                    }
 
-                    new[CONV(j,k,width)].r = t_r / ( (2*size+1)*(2*size+1) ) ;
-                    new[CONV(j,k,width)].g = t_g / ( (2*size+1)*(2*size+1) ) ;
-                    new[CONV(j,k,width)].b = t_b / ( (2*size+1)*(2*size+1) ) ;
+                    int div = (2*size+1)*(2*size+1);
+
+                    new[CONV(j,k,width)].r = t_r/div;
+                    new[CONV(j,k,width)].g = t_g/div;
+                    new[CONV(j,k,width)].b = t_b/div;
                 }
             }
 
-            /* Copy the middle part of the image */
-            for(j=height/10-size; j<height*0.9+size; j++)
+            #pragma omp parallel for collapse(2)
+            for (j = h10 - size; j < h90 + size; j++)
             {
-                for(k=size; k<width-size; k++)
+                for (k = size; k < width-size; k++)
                 {
-                    new[CONV(j,k,width)].r = p[i][CONV(j,k,width)].r ; 
-                    new[CONV(j,k,width)].g = p[i][CONV(j,k,width)].g ; 
-                    new[CONV(j,k,width)].b = p[i][CONV(j,k,width)].b ; 
+                    new[CONV(j,k,width)] = p[i][CONV(j,k,width)];
                 }
             }
 
-            /* Apply blur on the bottom part of the image (10%) */
-            for(j=height*0.9+size; j<height-size; j++)
+            #pragma omp parallel for collapse(2)
+            for (j = h90 + size; j < height-size; j++)
             {
-                for(k=size; k<width-size; k++)
+                for (k = size; k < width-size; k++)
                 {
-                    int stencil_j, stencil_k ;
-                    int t_r = 0 ;
-                    int t_g = 0 ;
-                    int t_b = 0 ;
+                    int stencil_j, stencil_k;
+                    int t_r = 0, t_g = 0, t_b = 0;
 
-                    for ( stencil_j = -size ; stencil_j <= size ; stencil_j++ )
-                    {
-                        for ( stencil_k = -size ; stencil_k <= size ; stencil_k++ )
+                    for (stencil_j = -size; stencil_j <= size; stencil_j++)
+                        for (stencil_k = -size; stencil_k <= size; stencil_k++)
                         {
-                            t_r += p[i][CONV(j+stencil_j,k+stencil_k,width)].r ;
-                            t_g += p[i][CONV(j+stencil_j,k+stencil_k,width)].g ;
-                            t_b += p[i][CONV(j+stencil_j,k+stencil_k,width)].b ;
+                            pixel px = p[i][CONV(j+stencil_j,k+stencil_k,width)];
+                            t_r += px.r;
+                            t_g += px.g;
+                            t_b += px.b;
                         }
-                    }
 
-                    new[CONV(j,k,width)].r = t_r / ( (2*size+1)*(2*size+1) ) ;
-                    new[CONV(j,k,width)].g = t_g / ( (2*size+1)*(2*size+1) ) ;
-                    new[CONV(j,k,width)].b = t_b / ( (2*size+1)*(2*size+1) ) ;
+                    int div = (2*size+1)*(2*size+1);
+
+                    new[CONV(j,k,width)].r = t_r/div;
+                    new[CONV(j,k,width)].g = t_g/div;
+                    new[CONV(j,k,width)].b = t_b/div;
                 }
             }
 
-            for(j=1; j<height-1; j++)
+            int global_end = 1;
+
+            #pragma omp parallel for collapse(2) reduction(&&:global_end)
+            for (j = 1; j < height-1; j++)
             {
-                for(k=1; k<width-1; k++)
+                for (k = 1; k < width-1; k++)
                 {
+                    float diff_r = new[CONV(j,k,width)].r - p[i][CONV(j,k,width)].r;
+                    float diff_g = new[CONV(j,k,width)].g - p[i][CONV(j,k,width)].g;
+                    float diff_b = new[CONV(j,k,width)].b - p[i][CONV(j,k,width)].b;
 
-                    float diff_r ;
-                    float diff_g ;
-                    float diff_b ;
+                    int local_ok =
+                        !(diff_r > threshold || -diff_r > threshold ||
+                          diff_g > threshold || -diff_g > threshold ||
+                          diff_b > threshold || -diff_b > threshold);
 
-                    diff_r = (new[CONV(j  ,k  ,width)].r - p[i][CONV(j  ,k  ,width)].r) ;
-                    diff_g = (new[CONV(j  ,k  ,width)].g - p[i][CONV(j  ,k  ,width)].g) ;
-                    diff_b = (new[CONV(j  ,k  ,width)].b - p[i][CONV(j  ,k  ,width)].b) ;
+                    global_end = global_end && local_ok;
 
-                    if ( diff_r > threshold || -diff_r > threshold 
-                            ||
-                             diff_g > threshold || -diff_g > threshold
-                             ||
-                              diff_b > threshold || -diff_b > threshold
-                       ) {
-                        end = 0 ;
-                    }
-
-                    p[i][CONV(j  ,k  ,width)].r = new[CONV(j  ,k  ,width)].r ;
-                    p[i][CONV(j  ,k  ,width)].g = new[CONV(j  ,k  ,width)].g ;
-                    p[i][CONV(j  ,k  ,width)].b = new[CONV(j  ,k  ,width)].b ;
+                    p[i][CONV(j,k,width)] = new[CONV(j,k,width)];
                 }
             }
 
-        }
-        while ( threshold > 0 && !end ) ;
+            end = global_end;
 
-#if SOBELF_DEBUG
-	printf( "BLUR: number of iterations for image %d\n", n_iter ) ;
-#endif
+        } while (threshold > 0 && !end);
 
-        free (new) ;
+        free(new);
     }
-
 }
 
-void
-apply_sobel_filter( animated_gif * image )
+void apply_sobel_filter(animated_gif *image)
 {
-    int i, j, k ;
-    int width, height ;
+    int i, j, k;
+    int width, height;
 
-    pixel ** p ;
+    pixel **p = image->p;
 
-    p = image->p ;
-
-    for ( i = 0 ; i < image->n_images ; i++ )
+    #pragma omp parallel for private(j,k,width,height)
+    for (i = 0; i < image->n_images; i++)
     {
-        width = image->width[i] ;
-        height = image->height[i] ;
+        width = image->width[i];
+        height = image->height[i];
 
-        pixel * sobel ;
+        pixel *sobel = (pixel *)malloc(width * height * sizeof(pixel));
 
-        sobel = (pixel *)malloc(width * height * sizeof( pixel ) ) ;
-
-        for(j=1; j<height-1; j++)
+        #pragma omp parallel for collapse(2)
+        for (j = 1; j < height-1; j++)
         {
-            for(k=1; k<width-1; k++)
+            for (k = 1; k < width-1; k++)
             {
-                int pixel_blue_no, pixel_blue_n, pixel_blue_ne;
-                int pixel_blue_so, pixel_blue_s, pixel_blue_se;
-                int pixel_blue_o , pixel_blue  , pixel_blue_e ;
+                int pixel_blue_no = p[i][CONV(j-1,k-1,width)].b;
+                int pixel_blue_n  = p[i][CONV(j-1,k  ,width)].b;
+                int pixel_blue_ne = p[i][CONV(j-1,k+1,width)].b;
 
-                float deltaX_blue ;
-                float deltaY_blue ;
-                float val_blue;
+                int pixel_blue_so = p[i][CONV(j+1,k-1,width)].b;
+                int pixel_blue_s  = p[i][CONV(j+1,k  ,width)].b;
+                int pixel_blue_se = p[i][CONV(j+1,k+1,width)].b;
 
-                pixel_blue_no = p[i][CONV(j-1,k-1,width)].b ;
-                pixel_blue_n  = p[i][CONV(j-1,k  ,width)].b ;
-                pixel_blue_ne = p[i][CONV(j-1,k+1,width)].b ;
-                pixel_blue_so = p[i][CONV(j+1,k-1,width)].b ;
-                pixel_blue_s  = p[i][CONV(j+1,k  ,width)].b ;
-                pixel_blue_se = p[i][CONV(j+1,k+1,width)].b ;
-                pixel_blue_o  = p[i][CONV(j  ,k-1,width)].b ;
-                pixel_blue    = p[i][CONV(j  ,k  ,width)].b ;
-                pixel_blue_e  = p[i][CONV(j  ,k+1,width)].b ;
+                int pixel_blue_o  = p[i][CONV(j  ,k-1,width)].b;
+                int pixel_blue_e  = p[i][CONV(j  ,k+1,width)].b;
 
-                deltaX_blue = -pixel_blue_no + pixel_blue_ne - 2*pixel_blue_o + 2*pixel_blue_e - pixel_blue_so + pixel_blue_se;             
+                float deltaX = -pixel_blue_no + pixel_blue_ne
+                               -2*pixel_blue_o + 2*pixel_blue_e
+                               -pixel_blue_so + pixel_blue_se;
 
-                deltaY_blue = pixel_blue_se + 2*pixel_blue_s + pixel_blue_so - pixel_blue_ne - 2*pixel_blue_n - pixel_blue_no;
+                float deltaY = pixel_blue_se + 2*pixel_blue_s + pixel_blue_so
+                               -pixel_blue_ne - 2*pixel_blue_n - pixel_blue_no;
 
-                val_blue = sqrt(deltaX_blue * deltaX_blue + deltaY_blue * deltaY_blue)/4;
+                float val = sqrt(deltaX*deltaX + deltaY*deltaY) / 4;
 
-
-                if ( val_blue > 50 ) 
+                if (val > 50)
                 {
-                    sobel[CONV(j  ,k  ,width)].r = 255 ;
-                    sobel[CONV(j  ,k  ,width)].g = 255 ;
-                    sobel[CONV(j  ,k  ,width)].b = 255 ;
-                } else
+                    sobel[CONV(j,k,width)].r = 255;
+                    sobel[CONV(j,k,width)].g = 255;
+                    sobel[CONV(j,k,width)].b = 255;
+                }
+                else
                 {
-                    sobel[CONV(j  ,k  ,width)].r = 0 ;
-                    sobel[CONV(j  ,k  ,width)].g = 0 ;
-                    sobel[CONV(j  ,k  ,width)].b = 0 ;
+                    sobel[CONV(j,k,width)].r = 0;
+                    sobel[CONV(j,k,width)].g = 0;
+                    sobel[CONV(j,k,width)].b = 0;
                 }
             }
         }
 
-        for(j=1; j<height-1; j++)
+        #pragma omp parallel for collapse(2)
+        for (j = 1; j < height-1; j++)
         {
-            for(k=1; k<width-1; k++)
+            for (k = 1; k < width-1; k++)
             {
-                p[i][CONV(j  ,k  ,width)].r = sobel[CONV(j  ,k  ,width)].r ;
-                p[i][CONV(j  ,k  ,width)].g = sobel[CONV(j  ,k  ,width)].g ;
-                p[i][CONV(j  ,k  ,width)].b = sobel[CONV(j  ,k  ,width)].b ;
+                p[i][CONV(j,k,width)] = sobel[CONV(j,k,width)];
             }
         }
 
-        free (sobel) ;
+        free(sobel);
     }
-
 }
 
 /*
