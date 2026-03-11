@@ -9,6 +9,7 @@
 #include <sys/time.h>
 #include <mpi.h>
 #include <omp.h>
+#include <string.h>
 
 #include "gif_lib.h"
 
@@ -41,185 +42,161 @@ typedef struct animated_gif
 animated_gif *
 load_pixels( char * filename ) 
 {
-    int rank, size;
-    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
-    MPI_Comm_size(MPI_COMM_WORLD, &size);
+    GifFileType * g ;
+    ColorMapObject * colmap ;
+    int error ;
+    int n_images ;
+    int * width ;
+    int * height ;
+    pixel ** p ;
+    int i ;
+    animated_gif * image ;
 
-    GifFileType *g = NULL;
-    int n_images = 0;
-    int *width = NULL;
-    int *height = NULL;
-
-    pixel *global_pixels = NULL;   /* buffer sur le rank 0 */
-    int *img_offsets = NULL;       /* offset de chaque image dans le buffer global */
-    int total_pixels = 0;
-    // J'ai choisi de passer à une représentation en 1D seulement, plus simple vu 
-    // la redistribution des pixels en MPI
-
-// Ici on charge le GIF sur le rank 0 pour préparer la distribution
-    if (rank == 0)
+    /* Open the GIF image (read mode) */
+    g = DGifOpenFileName( filename, &error ) ;
+    if ( g == NULL ) 
     {
-        int error;
-        g = DGifOpenFileName(filename, &error);
-        if (!g) return NULL;
+        fprintf( stderr, "Error DGifOpenFileName %s\n", filename ) ;
+        return NULL ;
+    }
 
-        if (DGifSlurp(g) != GIF_OK)
-            return NULL;
+    /* Read the GIF image */
+    error = DGifSlurp( g ) ;
+    if ( error != GIF_OK )
+    {
+        fprintf( stderr, 
+                "Error DGifSlurp: %d <%s>\n", error, GifErrorString(g->Error) ) ;
+        return NULL ;
+    }
 
-        n_images = g->ImageCount;
+    /* Grab the number of images and the size of each image */
+    n_images = g->ImageCount ;
 
-        width = malloc(n_images * sizeof(int));
-        height = malloc(n_images * sizeof(int));
-        img_offsets = malloc(n_images * sizeof(int));
+    width = (int *)malloc( n_images * sizeof( int ) ) ;
+    if ( width == NULL )
+    {
+        fprintf( stderr, "Unable to allocate width of size %d\n",
+                n_images ) ;
+        return 0 ;
+    }
 
-        ColorMapObject *colmap = g->SColorMap;
-        if (!colmap) return NULL;
+    height = (int *)malloc( n_images * sizeof( int ) ) ;
+    if ( height == NULL )
+    {
+        fprintf( stderr, "Unable to allocate height of size %d\n",
+                n_images ) ;
+        return 0 ;
+    }
 
-        /* Calcul taille totale */
-        for (int i = 0; i < n_images; i++)
+    /* Fill the width and height */
+    for ( i = 0 ; i < n_images ; i++ ) 
+    {
+        width[i] = g->SavedImages[i].ImageDesc.Width ;
+        height[i] = g->SavedImages[i].ImageDesc.Height ;
+
+#if SOBELF_DEBUG
+        printf( "Image %d: l:%d t:%d w:%d h:%d interlace:%d localCM:%p\n",
+                i, 
+                g->SavedImages[i].ImageDesc.Left,
+                g->SavedImages[i].ImageDesc.Top,
+                g->SavedImages[i].ImageDesc.Width,
+                g->SavedImages[i].ImageDesc.Height,
+                g->SavedImages[i].ImageDesc.Interlace,
+                g->SavedImages[i].ImageDesc.ColorMap
+                ) ;
+#endif
+    }
+
+
+    /* Get the global colormap */
+    colmap = g->SColorMap ;
+    if ( colmap == NULL ) 
+    {
+        fprintf( stderr, "Error global colormap is NULL\n" ) ;
+        return NULL ;
+    }
+
+#if SOBELF_DEBUG
+    printf( "Global color map: count:%d bpp:%d sort:%d\n",
+            g->SColorMap->ColorCount,
+            g->SColorMap->BitsPerPixel,
+            g->SColorMap->SortFlag
+            ) ;
+#endif
+
+    /* Allocate the array of pixels to be returned */
+    p = (pixel **)malloc( n_images * sizeof( pixel * ) ) ;
+    if ( p == NULL )
+    {
+        fprintf( stderr, "Unable to allocate array of %d images\n",
+                n_images ) ;
+        return NULL ;
+    }
+
+    for ( i = 0 ; i < n_images ; i++ ) 
+    {
+        p[i] = (pixel *)malloc( width[i] * height[i] * sizeof( pixel ) ) ;
+        if ( p[i] == NULL )
         {
-            width[i] = g->SavedImages[i].ImageDesc.Width;
-            height[i] = g->SavedImages[i].ImageDesc.Height;
-            img_offsets[i] = total_pixels;
-            total_pixels += width[i] * height[i];
+        fprintf( stderr, "Unable to allocate %d-th array of %d pixels\n",
+                i, width[i] * height[i] ) ;
+        return NULL ;
+        }
+    }
+    
+    /* Fill pixels */
+
+    /* For each image */
+    for ( i = 0 ; i < n_images ; i++ )
+    {
+        int j ;
+
+        /* Get the local colormap if needed */
+        if ( g->SavedImages[i].ImageDesc.ColorMap )
+        {
+
+            /* TODO No support for local color map */
+            fprintf( stderr, "Error: application does not support local colormap\n" ) ;
+            return NULL ;
+
+            colmap = g->SavedImages[i].ImageDesc.ColorMap ;
         }
 
-        global_pixels = malloc(total_pixels * sizeof(pixel));
-
-        /* Conversion en RGB */
-        for (int i = 0; i < n_images; i++)
+        /* Traverse the image and fill pixels */
+        for ( j = 0 ; j < width[i] * height[i] ; j++ ) 
         {
-            int npix = width[i] * height[i];
-            for (int j = 0; j < npix; j++)
-            {
-                int c = g->SavedImages[i].RasterBits[j];
-                global_pixels[img_offsets[i] + j].r = colmap->Colors[c].Red;
-                global_pixels[img_offsets[i] + j].g = colmap->Colors[c].Green;
-                global_pixels[img_offsets[i] + j].b = colmap->Colors[c].Blue;
-            }
+            int c ;
+
+            c = g->SavedImages[i].RasterBits[j] ;
+
+            p[i][j].r = colmap->Colors[c].Red ;
+            p[i][j].g = colmap->Colors[c].Green ;
+            p[i][j].b = colmap->Colors[c].Blue ;
         }
     }
 
-// Broadcast des informations sur le gif, pour que tous les process en disposent
-
-    MPI_Bcast(&n_images, 1, MPI_INT, 0, MPI_COMM_WORLD);
-
-    if (rank != 0)
+    /* Allocate image info */
+    image = (animated_gif *)malloc( sizeof(animated_gif) ) ;
+    if ( image == NULL ) 
     {
-        width = malloc(n_images * sizeof(int));
-        height = malloc(n_images * sizeof(int));
-        img_offsets = malloc(n_images * sizeof(int));
+        fprintf( stderr, "Unable to allocate memory for animated_gif\n" ) ;
+        return NULL ;
     }
 
-    MPI_Bcast(width, n_images, MPI_INT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(height, n_images, MPI_INT, 0, MPI_COMM_WORLD);
-    MPI_Bcast(img_offsets, n_images, MPI_INT, 0, MPI_COMM_WORLD);
+    /* Fill image fields */
+    image->n_images = n_images ;
+    image->width = width ;
+    image->height = height ;
+    image->p = p ;
+    image->g = g ;
 
-// On calcule les paramètres du scatterv/gatherv
+#if SOBELF_DEBUG
+    printf( "-> GIF w/ %d image(s) with first image of size %d x %d\n",
+            image->n_images, image->width[0], image->height[0] ) ;
+#endif
 
-    int *counts = calloc(size, sizeof(int));
-    int *displs = calloc(size, sizeof(int));
-
-    if (rank == 0)
-    {
-        for (int i = 0; i < n_images; i++)
-        {
-            int dest = i % size;
-            counts[dest] += width[i] * height[i];
-        }
-
-        /* Convertir counts en bytes pour MPI */
-        for (int i = 0; i < size; i++)
-            counts[i] *= sizeof(pixel);
-
-        displs[0] = 0;
-        for (int i = 1; i < size; i++)
-            displs[i] = displs[i-1] + counts[i-1];
-    }
-
-    /* Broadcast counts pour allocation locale */
-    MPI_Bcast(counts, size, MPI_INT, 0, MPI_COMM_WORLD);
-
-    int local_count = counts[rank];
-    pixel *local_pixels = malloc(local_count);
-
-// Scatterv: distribue les pixels à chaque process MPI
-
-    MPI_Scatterv(global_pixels,
-                 counts,
-                 displs,
-                 MPI_BYTE,
-                 local_pixels,
-                 local_count,
-                 MPI_BYTE,
-                 0,
-                 MPI_COMM_WORLD);
-
-// Traitement des pixels par chaque process MPI
-
-    int local_pixel_count = local_count / sizeof(pixel);
-    for (int i = 0; i < local_pixel_count; i++)
-    {
-        local_pixels[i].r = local_pixels[i].r;
-    }
-
-// Gatherv: cette fois on rassemble les pixels modifiés par chaque process MPI, le tout sur le rank 0
-
-    MPI_Gatherv(local_pixels,
-                local_count,
-                MPI_BYTE,
-                global_pixels,
-                counts,
-                displs,
-                MPI_BYTE,
-                0,
-                MPI_COMM_WORLD);
-
-// Dernière étape, on reconstruit la structure 'animated_gif' sur le rank 0
-
-    if (rank == 0)
-    {
-        animated_gif *image = malloc(sizeof(animated_gif));
-        image->n_images = n_images;
-        image->width = width;
-        image->height = height;
-        image->g = g;
-
-        pixel **p = malloc(n_images * sizeof(pixel*));
-
-        for (int i = 0; i < n_images; i++)
-        {
-            int npix = width[i] * height[i];
-            p[i] = &global_pixels[img_offsets[i]];
-        }
-
-        image->p = p;
-        free(img_offsets);
-        free(counts);
-        free(displs);
-        free(local_pixels);
-        return image;
-    }
-
-    /* Libération de la mémoire*/
-    free(width);
-    free(height);
-    free(img_offsets);
-    free(counts);
-    free(displs);
-    free(local_pixels);
-
-    return NULL;
+    return image ;
 }
-
-MPI_Datatype MPI_PIXEL;
-
-void create_pixel_type()
-{
-    MPI_Type_contiguous(3, MPI_INT, &MPI_PIXEL);
-    MPI_Type_commit(&MPI_PIXEL);
-}
-
 
 int 
 output_modified_read_gif( char * filename, GifFileType * g ) 
@@ -599,27 +576,56 @@ store_pixels( char * filename, animated_gif * image )
     return 1 ;
 }
 
-void apply_gray_filter(animated_gif *image)
+void apply_gray_filter( animated_gif * image, int rank, int nb_proc )
 {
-    int i, j;
-    pixel **p = image->p;
+    pixel ** p = image->p ;
 
-    // Boucle OpenMP ajoutée
-    #pragma omp parallel for private(j) schedule(static)
-    for (i = 0; i < image->n_images; i++)
+    // Distribuer les images entre les ranks
+    int n = image->n_images ;
+    int start = rank * n / nb_proc ;
+    int end   = (rank + 1) * n / nb_proc ;
+
+    // Chaque rank traite sa tranche
+    int i, j ;
+    for ( i = start ; i < end ; i++ )
     {
-        for (j = 0; j < image->width[i] * image->height[i]; j++)
+        int size = image->width[i] * image->height[i] ;
+
+        #pragma omp parallel for schedule(static)
+        for ( j = 0 ; j < size ; j++ )
         {
-            int moy;
+            int moy = (p[i][j].r + p[i][j].g + p[i][j].b) / 3 ;
+            if ( moy < 0 )   moy = 0 ;
+            if ( moy > 255 ) moy = 255 ;
 
-            moy = (p[i][j].r + p[i][j].g + p[i][j].b) / 3;
+            p[i][j].r = moy ;
+            p[i][j].g = moy ;
+            p[i][j].b = moy ;
+        }
+    }
 
-            if (moy < 0) moy = 0;
-            if (moy > 255) moy = 255;
-
-            p[i][j].r = moy;
-            p[i][j].g = moy;
-            p[i][j].b = moy;
+    // Synchronisation : rank 0 récupère les pixels de tous les ranks
+    // et on envoie et reçoit les tableaux pixel de chaque image
+    if ( rank != 0 )
+    {
+        for ( i = start ; i < end ; i++ )
+        {
+            int size = image->width[i] * image->height[i] ;
+            MPI_Send( p[i], size * sizeof(pixel), MPI_BYTE, 0, i, MPI_COMM_WORLD ) ;
+        }
+    }
+    else
+    {
+        int r ;
+        for ( r = 1 ; r < nb_proc ; r++ )
+        {
+            int r_start = r * n / nb_proc ;
+            int r_end   = (r + 1) * n / nb_proc ;
+            for ( i = r_start ; i < r_end ; i++ )
+            {
+                int size = image->width[i] * image->height[i] ;
+                MPI_Recv( p[i], size * sizeof(pixel), MPI_BYTE, r, i, MPI_COMM_WORLD, MPI_STATUS_IGNORE ) ;
+            }
         }
     }
 }
@@ -627,309 +633,374 @@ void apply_gray_filter(animated_gif *image)
 #define CONV(l,c,nb_c) \
     (l)*(nb_c)+(c)
 
-void apply_gray_line(animated_gif *image)
+void apply_gray_line( animated_gif * image ) 
 {
-    int i, j, k;
-    pixel **p = image->p;
+    int i, j, k ;
+    pixel ** p ;
 
-    // Boucle OpenMP ajoutée
-    #pragma omp parallel for private(j,k) schedule(static)
-    for (i = 0; i < image->n_images; i++)
+    p = image->p ;
+
+    for ( i = 0 ; i < image->n_images ; i++ )
     {
-        for (j = 0; j < 10; j++)
+        for ( j = 0 ; j < 10 ; j++ )
         {
-            for (k = image->width[i]/2; k < image->width[i]; k++)
+            for ( k = image->width[i]/2 ; k < image->width[i] ; k++ )
             {
-                p[i][CONV(j,k,image->width[i])].r = 0;
-                p[i][CONV(j,k,image->width[i])].g = 0;
-                p[i][CONV(j,k,image->width[i])].b = 0;
+            p[i][CONV(j,k,image->width[i])].r = 0 ;
+            p[i][CONV(j,k,image->width[i])].g = 0 ;
+            p[i][CONV(j,k,image->width[i])].b = 0 ;
             }
         }
     }
 }
 
-void apply_blur_filter(animated_gif *image, int size, int threshold)
+void apply_blur_filter( animated_gif * image, int size, int threshold,
+                                 int rank, int nb_proc )
 {
-    int i, j, k;
-    int width, height;
-    int end = 0;
-    int n_iter = 0;
+    int i, j, k ;
+    pixel ** p = image->p ;
+    int n = image->n_images ;
 
-    pixel **p = image->p;
-    pixel *new;
+    int start = rank * n / nb_proc ;
+    int end_img = (rank + 1) * n / nb_proc ;
 
-    #pragma omp parallel for private(j,k,width,height,new,end,n_iter)
-    for (i = 0; i < image->n_images; i++)
+    for ( i = start ; i < end_img ; i++ )
     {
-        width = image->width[i];
-        height = image->height[i];
-        n_iter = 0;
+        int width  = image->width[i] ;
+        int height = image->height[i] ;
+        int end    = 0 ;
+        int n_iter = 0 ;
 
-        new = (pixel *)malloc(width * height * sizeof(pixel));
+        pixel * new = (pixel *)malloc(width * height * sizeof(pixel)) ;
 
         do
         {
-            end = 1;
-            n_iter++;
+            end = 1 ;
+            n_iter++ ;
 
-            const int h10 = height / 10;
-            const int h90 = (9 * height) / 10;
-
-            #pragma omp parallel for collapse(2)
-            for (j = 0; j < height-1; j++)
-            {
-                for (k = 0; k < width-1; k++)
+            /* Étape 1 — copie brute (fidèle à l'original) */
+            #pragma omp parallel for collapse(2) schedule(static)
+            for ( j = 0 ; j < height-1 ; j++ )
+                for ( k = 0 ; k < width-1 ; k++ )
                 {
-                    new[CONV(j,k,width)] = p[i][CONV(j,k,width)];
+                    new[CONV(j,k,width)].r = p[i][CONV(j,k,width)].r ;
+                    new[CONV(j,k,width)].g = p[i][CONV(j,k,width)].g ;
+                    new[CONV(j,k,width)].b = p[i][CONV(j,k,width)].b ;
                 }
-            }
 
-            #pragma omp parallel for collapse(2)
-            for (j = size; j < h10 - size; j++)
+            /* Étape 2 — blur top 10% */
+            #pragma omp parallel for collapse(2) schedule(static)
+            for ( j = size ; j < height/10-size ; j++ )
             {
-                for (k = size; k < width-size; k++)
+                for ( k = size ; k < width-size ; k++ )
                 {
-                    int stencil_j, stencil_k;
-                    int t_r = 0, t_g = 0, t_b = 0;
+                    int stencil_j, stencil_k ;
+                    int t_r = 0, t_g = 0, t_b = 0 ;
 
-                    for (stencil_j = -size; stencil_j <= size; stencil_j++)
-                        for (stencil_k = -size; stencil_k <= size; stencil_k++)
+                    for ( stencil_j = -size ; stencil_j <= size ; stencil_j++ )
+                        for ( stencil_k = -size ; stencil_k <= size ; stencil_k++ )
                         {
-                            pixel px = p[i][CONV(j+stencil_j,k+stencil_k,width)];
-                            t_r += px.r;
-                            t_g += px.g;
-                            t_b += px.b;
+                            t_r += p[i][CONV(j+stencil_j,k+stencil_k,width)].r ;
+                            t_g += p[i][CONV(j+stencil_j,k+stencil_k,width)].g ;
+                            t_b += p[i][CONV(j+stencil_j,k+stencil_k,width)].b ;
                         }
 
-                    int div = (2*size+1)*(2*size+1);
-
-                    new[CONV(j,k,width)].r = t_r/div;
-                    new[CONV(j,k,width)].g = t_g/div;
-                    new[CONV(j,k,width)].b = t_b/div;
+                    int denom = (2*size+1)*(2*size+1) ;
+                    new[CONV(j,k,width)].r = t_r / denom ;
+                    new[CONV(j,k,width)].g = t_g / denom ;
+                    new[CONV(j,k,width)].b = t_b / denom ;
                 }
             }
 
-            #pragma omp parallel for collapse(2)
-            for (j = h10 - size; j < h90 + size; j++)
-            {
-                for (k = size; k < width-size; k++)
+            /* Étape 3 — copie middle 80% */
+            #pragma omp parallel for collapse(2) schedule(static)
+            for ( j = height/10-size ; j < height*9/10+size ; j++ )
+                for ( k = size ; k < width-size ; k++ )
                 {
-                    new[CONV(j,k,width)] = p[i][CONV(j,k,width)];
+                    new[CONV(j,k,width)].r = p[i][CONV(j,k,width)].r ;
+                    new[CONV(j,k,width)].g = p[i][CONV(j,k,width)].g ;
+                    new[CONV(j,k,width)].b = p[i][CONV(j,k,width)].b ;
                 }
-            }
 
-            #pragma omp parallel for collapse(2)
-            for (j = h90 + size; j < height-size; j++)
+            /* Étape 4 — blur bottom 10% */
+            #pragma omp parallel for collapse(2) schedule(static)
+            for ( j = height*9/10+size ; j < height-size ; j++ )
             {
-                for (k = size; k < width-size; k++)
+                for ( k = size ; k < width-size ; k++ )
                 {
-                    int stencil_j, stencil_k;
-                    int t_r = 0, t_g = 0, t_b = 0;
+                    int stencil_j, stencil_k ;
+                    int t_r = 0, t_g = 0, t_b = 0 ;
 
-                    for (stencil_j = -size; stencil_j <= size; stencil_j++)
-                        for (stencil_k = -size; stencil_k <= size; stencil_k++)
+                    for ( stencil_j = -size ; stencil_j <= size ; stencil_j++ )
+                        for ( stencil_k = -size ; stencil_k <= size ; stencil_k++ )
                         {
-                            pixel px = p[i][CONV(j+stencil_j,k+stencil_k,width)];
-                            t_r += px.r;
-                            t_g += px.g;
-                            t_b += px.b;
+                            t_r += p[i][CONV(j+stencil_j,k+stencil_k,width)].r ;
+                            t_g += p[i][CONV(j+stencil_j,k+stencil_k,width)].g ;
+                            t_b += p[i][CONV(j+stencil_j,k+stencil_k,width)].b ;
                         }
 
-                    int div = (2*size+1)*(2*size+1);
-
-                    new[CONV(j,k,width)].r = t_r/div;
-                    new[CONV(j,k,width)].g = t_g/div;
-                    new[CONV(j,k,width)].b = t_b/div;
+                    int denom = (2*size+1)*(2*size+1) ;
+                    new[CONV(j,k,width)].r = t_r / denom ;
+                    new[CONV(j,k,width)].g = t_g / denom ;
+                    new[CONV(j,k,width)].b = t_b / denom ;
                 }
             }
 
-            int global_end = 1;
-
-            #pragma omp parallel for collapse(2) reduction(&&:global_end)
-            for (j = 1; j < height-1; j++)
+            /* Étape 5 — convergence check + copie new -> p[i] */
+            /* 'end' commence à 1, on le met à 0 si un pixel dépasse le threshold */
+            #pragma omp parallel for collapse(2) schedule(static) reduction(&:end)
+            for ( j = 1 ; j < height-1 ; j++ )
             {
-                for (k = 1; k < width-1; k++)
+                for ( k = 1 ; k < width-1 ; k++ )
                 {
-                    float diff_r = new[CONV(j,k,width)].r - p[i][CONV(j,k,width)].r;
-                    float diff_g = new[CONV(j,k,width)].g - p[i][CONV(j,k,width)].g;
-                    float diff_b = new[CONV(j,k,width)].b - p[i][CONV(j,k,width)].b;
+                    float diff_r = new[CONV(j,k,width)].r - p[i][CONV(j,k,width)].r ;
+                    float diff_g = new[CONV(j,k,width)].g - p[i][CONV(j,k,width)].g ;
+                    float diff_b = new[CONV(j,k,width)].b - p[i][CONV(j,k,width)].b ;
 
-                    int local_ok =
-                        !(diff_r > threshold || -diff_r > threshold ||
-                          diff_g > threshold || -diff_g > threshold ||
-                          diff_b > threshold || -diff_b > threshold);
+                    if ( diff_r > threshold || -diff_r > threshold ||
+                         diff_g > threshold || -diff_g > threshold ||
+                         diff_b > threshold || -diff_b > threshold )
+                    {
+                        end = 0 ; /* reduction(&:end) : AND sur tous les threads */
+                    }
 
-                    global_end = global_end && local_ok;
-
-                    p[i][CONV(j,k,width)] = new[CONV(j,k,width)];
+                    p[i][CONV(j,k,width)].r = new[CONV(j,k,width)].r ;
+                    p[i][CONV(j,k,width)].g = new[CONV(j,k,width)].g ;
+                    p[i][CONV(j,k,width)].b = new[CONV(j,k,width)].b ;
                 }
             }
 
-            end = global_end;
+        } while ( threshold > 0 && !end ) ;
 
-        } while (threshold > 0 && !end);
+        free(new) ;
+    }
 
-        free(new);
+    /* MPI Gather — même pattern */
+    if ( rank != 0 )
+    {
+        for ( i = start ; i < end_img ; i++ )
+        {
+            int size_px = image->width[i] * image->height[i] ;
+            MPI_Send( p[i], size_px * sizeof(pixel), MPI_BYTE, 0, i, MPI_COMM_WORLD ) ;
+        }
+    }
+    else
+    {
+        int r ;
+        for ( r = 1 ; r < nb_proc ; r++ )
+        {
+            int r_start = r * n / nb_proc ;
+            int r_end   = (r + 1) * n / nb_proc ;
+            for ( i = r_start ; i < r_end ; i++ )
+            {
+                int size_px = image->width[i] * image->height[i] ;
+                MPI_Recv( p[i], size_px * sizeof(pixel), MPI_BYTE, r, i, MPI_COMM_WORLD, MPI_STATUS_IGNORE ) ;
+            }
+        }
     }
 }
 
-void apply_sobel_filter(animated_gif *image)
+void apply_sobel_filter( animated_gif * image, int rank, int nb_proc )
 {
-    int i, j, k;
-    int width, height;
+    int i, j, k ;
+    pixel ** p = image->p ;
+    int n = image->n_images ;
 
-    pixel **p = image->p;
+    int start = rank * n / nb_proc ;
+    int end   = (rank + 1) * n / nb_proc ;
 
-    #pragma omp parallel for private(j,k,width,height)
-    for (i = 0; i < image->n_images; i++)
+    for ( i = start ; i < end ; i++ )
     {
-        width = image->width[i];
-        height = image->height[i];
+        int width  = image->width[i] ;
+        int height = image->height[i] ;
 
-        pixel *sobel = (pixel *)malloc(width * height * sizeof(pixel));
+        pixel * sobel = (pixel *)malloc(width * height * sizeof(pixel)) ;
 
-        #pragma omp parallel for collapse(2)
-        for (j = 1; j < height-1; j++)
+        // Initialise les bords à 0
+        memset(sobel, 0, width * height * sizeof(pixel)) ;
+
+        #pragma omp parallel for collapse(2) schedule(static)
+        for ( j = 1 ; j < height-1 ; j++ )
         {
-            for (k = 1; k < width-1; k++)
+            for ( k = 1 ; k < width-1 ; k++ )
             {
-                int pixel_blue_no = p[i][CONV(j-1,k-1,width)].b;
-                int pixel_blue_n  = p[i][CONV(j-1,k  ,width)].b;
-                int pixel_blue_ne = p[i][CONV(j-1,k+1,width)].b;
-
-                int pixel_blue_so = p[i][CONV(j+1,k-1,width)].b;
-                int pixel_blue_s  = p[i][CONV(j+1,k  ,width)].b;
-                int pixel_blue_se = p[i][CONV(j+1,k+1,width)].b;
-
-                int pixel_blue_o  = p[i][CONV(j  ,k-1,width)].b;
-                int pixel_blue_e  = p[i][CONV(j  ,k+1,width)].b;
+                int pixel_blue_no = p[i][CONV(j-1,k-1,width)].b ;
+                int pixel_blue_n  = p[i][CONV(j-1,k  ,width)].b ;
+                int pixel_blue_ne = p[i][CONV(j-1,k+1,width)].b ;
+                int pixel_blue_so = p[i][CONV(j+1,k-1,width)].b ;
+                int pixel_blue_s  = p[i][CONV(j+1,k  ,width)].b ;
+                int pixel_blue_se = p[i][CONV(j+1,k+1,width)].b ;
+                int pixel_blue_o  = p[i][CONV(j  ,k-1,width)].b ;
+                int pixel_blue_e  = p[i][CONV(j  ,k+1,width)].b ;
 
                 float deltaX = -pixel_blue_no + pixel_blue_ne
-                               -2*pixel_blue_o + 2*pixel_blue_e
-                               -pixel_blue_so + pixel_blue_se;
+                               - 2*pixel_blue_o + 2*pixel_blue_e
+                               - pixel_blue_so + pixel_blue_se ;
 
-                float deltaY = pixel_blue_se + 2*pixel_blue_s + pixel_blue_so
-                               -pixel_blue_ne - 2*pixel_blue_n - pixel_blue_no;
+                float deltaY =  pixel_blue_se + 2*pixel_blue_s + pixel_blue_so
+                               - pixel_blue_ne - 2*pixel_blue_n - pixel_blue_no ;
 
-                float val = sqrt(deltaX*deltaX + deltaY*deltaY) / 4;
+                float val = sqrt(deltaX*deltaX + deltaY*deltaY) / 4 ;
 
-                if (val > 50)
-                {
-                    sobel[CONV(j,k,width)].r = 255;
-                    sobel[CONV(j,k,width)].g = 255;
-                    sobel[CONV(j,k,width)].b = 255;
-                }
-                else
-                {
-                    sobel[CONV(j,k,width)].r = 0;
-                    sobel[CONV(j,k,width)].g = 0;
-                    sobel[CONV(j,k,width)].b = 0;
-                }
+                int color = (val > 50) ? 255 : 0 ;
+                sobel[CONV(j,k,width)].r = color ;
+                sobel[CONV(j,k,width)].g = color ;
+                sobel[CONV(j,k,width)].b = color ;
             }
         }
 
-        #pragma omp parallel for collapse(2)
-        for (j = 1; j < height-1; j++)
+        // Recopie sobel -> p[i]
+        #pragma omp parallel for schedule(static)
+        for ( j = 0 ; j < width * height ; j++ )
         {
-            for (k = 1; k < width-1; k++)
-            {
-                p[i][CONV(j,k,width)] = sobel[CONV(j,k,width)];
-            }
+            p[i][j].r = sobel[j].r ;
+            p[i][j].g = sobel[j].g ;
+            p[i][j].b = sobel[j].b ;
         }
 
-        free(sobel);
+        free(sobel) ;
+    }
+
+    // MPI Gather — même pattern que gray_filter
+    if ( rank != 0 )
+    {
+        for ( i = start ; i < end ; i++ )
+        {
+            int size = image->width[i] * image->height[i] ;
+            MPI_Send( p[i], size * sizeof(pixel), MPI_BYTE, 0, i, MPI_COMM_WORLD ) ;
+        }
+    }
+    else
+    {
+        int r ;
+        for ( r = 1 ; r < nb_proc ; r++ )
+        {
+            int r_start = r * n / nb_proc ;
+            int r_end   = (r + 1) * n / nb_proc ;
+            for ( i = r_start ; i < r_end ; i++ )
+            {
+                int size = image->width[i] * image->height[i] ;
+                MPI_Recv( p[i], size * sizeof(pixel), MPI_BYTE, r, i, MPI_COMM_WORLD, MPI_STATUS_IGNORE ) ;
+            }
+        }
     }
 }
 
 /*
  * Main entry point
  */
-int 
-main( int argc, char ** argv )
+int main( int argc, char ** argv )
 {
-    char * input_filename ; 
+    char * input_filename ;
     char * output_filename ;
     animated_gif * image ;
-    struct timeval t1, t2;
+    struct timeval t1, t2 ;
     double duration ;
 
-    int mpi_rank, mpi_number, mpi_provided_thread_support ;
+    int rank, nb_proc ;
 
-    MPI_Init_thread( &argc, &argv, MPI_THREAD_MULTIPLE, &mpi_provided_thread_support ) ;
-    MPI_Comm_rank( MPI_COMM_WORLD, &mpi_rank ) ;
-    MPI_Comm_size( MPI_COMM_WORLD, &mpi_number ) ;
+    /* Init MPI */
+    MPI_Init( &argc, &argv ) ;
+    MPI_Comm_rank( MPI_COMM_WORLD, &rank ) ;
+    MPI_Comm_size( MPI_COMM_WORLD, &nb_proc ) ;
 
-    /* Check command-line arguments */
     if ( argc < 3 )
     {
-        fprintf( stderr, "Usage: %s input.gif output.gif \n", argv[0] ) ;
+        if ( rank == 0 )
+            fprintf( stderr, "Usage: %s input.gif output.gif\n", argv[0] ) ;
+        MPI_Finalize() ;
         return 1 ;
     }
 
-    input_filename = argv[1] ;
+    input_filename  = argv[1] ;
     output_filename = argv[2] ;
 
-    /* IMPORT Timer start */
-    gettimeofday(&t1, NULL);
+    /* -------------------------------------------------- */
+    /* IMPORT : rank 0 charge, puis broadcast vers tous   */
+    /* -------------------------------------------------- */
 
-    /* Load file and store the pixels in array */
-    image = load_pixels( input_filename ) ;
-    if ( image == NULL && mpi_rank == 0 ) { 
-        MPI_Finalize();
-        return 1 ; 
-    }
-
-    /* IMPORT Timer stop */
-    gettimeofday(&t2, NULL);
-
-    duration = (t2.tv_sec -t1.tv_sec)+((t2.tv_usec-t1.tv_usec)/1e6);
-
-    if ( mpi_rank == 0 )
+    if ( rank == 0 )
     {
-        printf( "GIF loaded from file %s with %d image(s) in %lf s\n", 
+        gettimeofday(&t1, NULL) ;
+        image = load_pixels( input_filename ) ;
+        if ( image == NULL )
+        {
+            MPI_Abort( MPI_COMM_WORLD, 1 ) ;
+            return 1 ;
+        }
+        gettimeofday(&t2, NULL) ;
+        duration = (t2.tv_sec-t1.tv_sec) + (t2.tv_usec-t1.tv_usec)/1e6 ;
+        printf( "GIF loaded from file %s with %d image(s) in %lf s\n",
                 input_filename, image->n_images, duration ) ;
     }
-
-    /* Only rank 0 continues with processing */
-    if ( mpi_rank == 0 )
+    else
     {
-        /* FILTER Timer start */
-        gettimeofday(&t1, NULL);
+        /* Les autres ranks allouent une coquille vide */
+        image = (animated_gif *)malloc( sizeof(animated_gif) ) ;
+        image->g = NULL ;
+    }
 
-        /* Convert the pixels into grayscale */
-        apply_gray_filter( image ) ;
+    /* Broadcast n_images */
+    MPI_Bcast( &image->n_images, 1, MPI_INT, 0, MPI_COMM_WORLD ) ;
 
-        /* Apply blur filter with convergence value */
-        apply_blur_filter( image, 5, 20 ) ;
+    /* Broadcast width[] et height[] */
+    if ( rank != 0 )
+    {
+        image->width  = (int *)malloc( image->n_images * sizeof(int) ) ;
+        image->height = (int *)malloc( image->n_images * sizeof(int) ) ;
+    }
+    MPI_Bcast( image->width,  image->n_images, MPI_INT, 0, MPI_COMM_WORLD ) ;
+    MPI_Bcast( image->height, image->n_images, MPI_INT, 0, MPI_COMM_WORLD ) ;
 
-        /* Apply sobel filter on pixels */
-        apply_sobel_filter( image ) ;
+    /* Broadcast pixels de chaque image */
+    if ( rank != 0 )
+    {
+        image->p = (pixel **)malloc( image->n_images * sizeof(pixel *) ) ;
+        for ( int i = 0 ; i < image->n_images ; i++ )
+            image->p[i] = (pixel *)malloc(
+                image->width[i] * image->height[i] * sizeof(pixel) ) ;
+    }
+    for ( int i = 0 ; i < image->n_images ; i++ )
+    {
+        int size_px = image->width[i] * image->height[i] ;
+        MPI_Bcast( image->p[i], size_px * sizeof(pixel), MPI_BYTE, 0, MPI_COMM_WORLD ) ;
+    }
 
-        /* FILTER Timer stop */
-        gettimeofday(&t2, NULL);
+    /* -------------------------------------------------- */
+    /* FILTER                                             */
+    /* -------------------------------------------------- */
 
-        duration = (t2.tv_sec -t1.tv_sec)+((t2.tv_usec-t1.tv_usec)/1e6);
+    gettimeofday(&t1, NULL) ;
 
+    apply_gray_filter( image, rank, nb_proc ) ;
+    apply_blur_filter( image, 5, 20, rank, nb_proc ) ;
+    apply_sobel_filter( image, rank, nb_proc ) ;
+
+    gettimeofday(&t2, NULL) ;
+    duration = (t2.tv_sec-t1.tv_sec) + (t2.tv_usec-t1.tv_usec)/1e6 ;
+
+    if ( rank == 0 )
         printf( "SOBEL done in %lf s\n", duration ) ;
 
-        /* EXPORT Timer start */
-        gettimeofday(&t1, NULL);
+    /* -------------------------------------------------- */
+    /* EXPORT : seulement rank 0                          */
+    /* -------------------------------------------------- */
 
-        /* Store file from array of pixels to GIF file */
-        if ( !store_pixels( output_filename, image ) ) { 
-            MPI_Finalize();
-            return 1 ; 
+    if ( rank == 0 )
+    {
+        gettimeofday(&t1, NULL) ;
+
+        if ( !store_pixels( output_filename, image ) )
+        {
+            MPI_Finalize() ;
+            return 1 ;
         }
 
-        /* EXPORT Timer stop */
-        gettimeofday(&t2, NULL);
-
-        duration = (t2.tv_sec -t1.tv_sec)+((t2.tv_usec-t1.tv_usec)/1e6);
-
+        gettimeofday(&t2, NULL) ;
+        duration = (t2.tv_sec-t1.tv_sec) + (t2.tv_usec-t1.tv_usec)/1e6 ;
         printf( "Export done in %lf s in file %s\n", duration, output_filename ) ;
     }
 
-    MPI_Finalize();
-
+    MPI_Finalize() ;
     return 0 ;
 }
